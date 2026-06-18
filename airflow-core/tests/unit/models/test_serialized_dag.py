@@ -1018,3 +1018,60 @@ class TestSerializedDagModel:
 
         # The name must have been updated in the DB.
         assert updated_alert.name == "updated name"
+
+    def test_non_deadline_change_preserves_alert_link(self, testing_dag_bundle, session):
+        """Re-serialize on a non-deadline change must keep the deadline_alert link.
+
+        Materialization at dagrun creation joins on
+        ``deadline_alert.serialized_dag_id``, so the new serialized_dag row needs
+        its own alert row — otherwise the deadline never fires.
+        """
+        dag_id = "test_non_deadline_change"
+
+        # Run the dagrun so the existing dag_version has task instances; that
+        # forces the next write_dag into the new-row INSERT branch.
+        dag = DAG(
+            dag_id=dag_id,
+            deadline=DeadlineAlert(
+                reference=DeadlineReference.DAGRUN_QUEUED_AT,
+                interval=timedelta(minutes=5),
+                callback=AsyncCallback(empty_callback_for_deadline),
+            ),
+        )
+        EmptyOperator(task_id="task1", dag=dag)
+        scheduler_dag = sync_dag_to_db(dag, session=session)
+        scheduler_dag.create_dagrun(
+            run_id="test1",
+            run_after=DEFAULT_DATE,
+            state=DagRunState.QUEUED,
+            logical_date=DEFAULT_DATE,
+            data_interval=(DEFAULT_DATE, DEFAULT_DATE),
+            triggered_by=DagRunTriggeredByType.TEST,
+            run_type=DagRunType.MANUAL,
+        )
+        session.commit()
+
+        orig_serdag = session.scalar(select(SDM).where(SDM.dag_id == dag_id).order_by(SDM.created_at.desc()))
+        orig_alert = session.scalar(select(DAM).where(DAM.serialized_dag_id == orig_serdag.id))
+        assert orig_alert is not None
+
+        # Add a task — deadline definition unchanged.
+        EmptyOperator(task_id="task2", dag=dag)
+
+        SDM.write_dag(LazyDeserializedDAG.from_dag(dag), bundle_name="testing", session=session)
+        session.commit()
+
+        serdag_count = session.scalar(select(func.count()).select_from(SDM).where(SDM.dag_id == dag_id))
+        assert serdag_count == 2
+
+        new_serdag = session.scalar(select(SDM).where(SDM.dag_id == dag_id).order_by(SDM.created_at.desc()))
+        assert new_serdag.id != orig_serdag.id
+
+        deadline_uuids = new_serdag.data["dag"]["deadline"]
+        assert deadline_uuids
+
+        new_alert = session.scalar(select(DAM).where(DAM.serialized_dag_id == new_serdag.id))
+        assert new_alert is not None, (
+            f"serialized_dag {new_serdag.id} has deadline UUID {deadline_uuids} in JSON "
+            f"but no deadline_alert row links to it"
+        )
